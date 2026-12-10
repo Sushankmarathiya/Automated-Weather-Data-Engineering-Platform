@@ -1,0 +1,41 @@
+# ==============================================================================
+# DATAFLOW — Python Dependencies
+# ==============================================================================
+# Compatibility Targets:
+#   - Docker Runtime : Python 3.11 (recommended for Airflow & dbt parity)
+#   - Local Host     : Python 3.11 - 3.13 (verified against dbt >= 1.10 & Pandas)
+#
+# Architectural Note on Apache Airflow:
+#   Apache Airflow 2.10.5 pins SQLAlchemy < 2.0, which conflicts with modern
+#   SQLAlchemy 2.x and some dbt-core transitive dependencies if installed in
+#   the same Python environment. Therefore, Airflow runs in its own official
+#   container (`apache/airflow:2.10.5-python3.11`) with Airflow's constraints
+#   file, while dbt-core/dbt-postgres runs in an isolated virtualenv inside the
+#   Airflow container (or locally via this requirements.txt).
+# ==============================================================================
+
+# --- Core Data Processing ---
+pandas>=2.2.3,<3.2.0
+numpy>=2.0.0,<2.6.0
+
+# --- API Ingestion, Retries & Configuration ---
+requests>=2.32.3,<3.0.0
+tenacity>=8.5.0,<10.0.0
+python-dotenv>=1.0.1,<2.0.0
+pydantic>=2.9.0,<3.0.0
+
+# --- PostgreSQL & ORM ---
+SQLAlchemy>=2.0.35,<2.2.0
+psycopg2-binary>=2.9.10,<3.0.0
+
+# --- Transformation (dbt Core + PostgreSQL Adapter) ---
+dbt-core>=1.10.0,<1.12.0
+dbt-postgres>=1.10.0,<1.12.0
+
+# --- Analytics Dashboard ---
+streamlit>=1.45.0,<2.0.0
+plotly>=5.24.0,<7.3.0
+
+# --- Testing & Quality ---
+pytest>=8.3.0,<10.0.0
+pytest-mock>=3.14.0,<4.0.0

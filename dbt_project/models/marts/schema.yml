@@ -1,0 +1,62 @@
+version: 2
+
+models:
+  - name: mart_daily_city_weather
+    description: "Gold daily city-level weather statistics (temperature, humidity, precipitation, wind)."
+    columns:
+      - name: daily_city_key
+        data_tests:
+          - unique
+          - not_null
+      - name: city_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_cities')
+                field: city_id
+      - name: observation_date
+        data_tests:
+          - not_null
+      - name: avg_temperature_c
+        data_tests:
+          - not_null
+      - name: total_precipitation_mm
+        data_tests:
+          - not_null
+
+  - name: mart_monthly_city_weather
+    description: "Gold monthly city-level weather aggregates and rainy-day statistics."
+    columns:
+      - name: monthly_city_key
+        data_tests:
+          - unique
+          - not_null
+      - name: city_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_cities')
+                field: city_id
+      - name: observation_month
+        data_tests:
+          - not_null
+
+  - name: mart_city_weather_trends
+    description: "Gold analytical trends table with 7-day rolling temperature/precipitation and city baseline anomalies."
+    columns:
+      - name: trend_key
+        data_tests:
+          - unique
+          - not_null
+      - name: city_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_cities')
+                field: city_id
+      - name: observation_date
+        data_tests:
+          - not_null

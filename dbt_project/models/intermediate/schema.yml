@@ -1,0 +1,25 @@
+version: 2
+
+models:
+  - name: int_weather_enriched
+    description: "City-enriched hourly weather observations with WMO labels, rain flags, and 24h rolling averages."
+    columns:
+      - name: weather_observation_key
+        data_tests:
+          - unique
+          - not_null
+      - name: city_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_cities')
+                field: city_id
+      - name: weather_condition
+        data_tests:
+          - not_null
+      - name: thermal_comfort_band
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["Cool", "Comfortable", "Warm", "Hot", "Unknown"]

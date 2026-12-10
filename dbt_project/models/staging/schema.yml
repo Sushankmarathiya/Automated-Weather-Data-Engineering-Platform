@@ -1,0 +1,41 @@
+version: 2
+
+models:
+  - name: stg_cities
+    description: "Active tracked cities dimension staging view."
+    columns:
+      - name: city_id
+        data_tests:
+          - unique
+          - not_null
+      - name: city_name
+        data_tests:
+          - unique
+          - not_null
+
+  - name: stg_weather_observations
+    description: "Standardized hourly weather observations from Silver staging."
+    columns:
+      - name: weather_observation_key
+        data_tests:
+          - unique
+          - not_null
+      - name: city_name
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_cities')
+                field: city_name
+      - name: observed_at
+        data_tests:
+          - not_null
+      - name: observation_date
+        data_tests:
+          - not_null
+      - name: data_type
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["forecast", "archive"]

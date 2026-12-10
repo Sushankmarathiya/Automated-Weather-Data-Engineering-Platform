@@ -1,0 +1,38 @@
+version: 2
+
+sources:
+  - name: silver
+    description: "Cleaned and standardized weather staging records loaded by Python ETL."
+    schema: silver
+    tables:
+      - name: stg_weather
+        description: "Hourly weather observations per city and endpoint type."
+        columns:
+          - name: stg_id
+            data_tests:
+              - unique
+              - not_null
+          - name: city_name
+            data_tests:
+              - not_null
+          - name: observed_at
+            data_tests:
+              - not_null
+
+  - name: gold
+    description: "Warehouse dimension and fact tables populated by Python ETL."
+    schema: gold
+    tables:
+      - name: dim_city
+        description: "Canonical dimension table of tracked Indian cities."
+        columns:
+          - name: city_id
+            data_tests:
+              - unique
+              - not_null
+          - name: city_name
+            data_tests:
+              - unique
+              - not_null
+      - name: fact_weather
+        description: "Hourly weather fact table joined to dim_city."

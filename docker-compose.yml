@@ -1,0 +1,154 @@
+# ==============================================================================
+# DATAFLOW — Docker Compose Stack
+# Services: PostgreSQL 16, Apache Airflow 2.10.5 (LocalExecutor), Streamlit
+# ==============================================================================
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: airflow
+  env_file:
+    - .env
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    DATA_BRONZE_DIR: /opt/airflow/project/data/bronze
+    DATA_SILVER_DIR: /opt/airflow/project/data/silver
+    LOG_DIR: /opt/airflow/project/logs
+    DBT_PROJECT_DIR: /opt/airflow/project/dbt_project
+    DBT_PROFILES_DIR: /opt/airflow/project/dbt_project
+    DBT_TARGET: docker
+    DBT_EXECUTABLE: /opt/dbt_venv/bin/dbt
+    PYTHONPATH: /opt/airflow/project
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./database:/opt/airflow/project/database
+    - ./ingestion:/opt/airflow/project/ingestion
+    - ./transformation:/opt/airflow/project/transformation
+    - ./dbt_project:/opt/airflow/project/dbt_project
+    - ./data:/opt/airflow/project/data
+    - ./logs:/opt/airflow/project/logs
+  networks:
+    - dataflow-net
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: dataflow-postgres
+    env_file:
+      - .env
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init_databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
+      - ./database/schema.sql:/opt/dataflow/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - dataflow-net
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: dataflow-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create \
+          --username "${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
+          --firstname Data \
+          --lastname Engineer \
+          --role Admin \
+          --email admin@dataflow.local \
+          --password "${_AIRFLOW_WWW_USER_PASSWORD}" || true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: dataflow-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: dataflow-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  streamlit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app
+    container_name: dataflow-streamlit
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      DBT_TARGET: docker
+    ports:
+      - "${STREAMLIT_SERVER_PORT:-8501}:8501"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8501/_stcore/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - dataflow-net
+
+volumes:
+  postgres_data:
+
+networks:
+  dataflow-net:
+    driver: bridge

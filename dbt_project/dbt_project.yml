@@ -1,0 +1,31 @@
+name: "dataflow_weather"
+version: "1.0.0"
+config-version: 2
+
+profile: "dataflow_weather"
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  dataflow_weather:
+    staging:
+      +materialized: view
+      +schema: dbt_staging
+      +tags: ["staging", "silver"]
+    intermediate:
+      +materialized: view
+      +schema: dbt_intermediate
+      +tags: ["intermediate"]
+    marts:
+      +materialized: table
+      +schema: gold
+      +tags: ["marts", "gold"]
