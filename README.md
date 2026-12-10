@@ -108,8 +108,8 @@ DataFlow/
 
 ### 1. Clone and Configure Environment Variables
 ```powershell
-git clone https://github.com/Sushankmarathiya/DataFlow.git DataFlow
-cd DataFlow
+git clone https://github.com/Sushankmarathiya/Automated-Weather-Data-Engineering-Platform.git
+cd Automated-Weather-Data-Engineering-Platform
 Copy-Item .env.example .env
 ```
 Open `.env` and replace all `change_me_*` placeholders with secure local credentials and a generated Airflow Fernet key:
