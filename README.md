@@ -108,7 +108,7 @@ DataFlow/
 
 ### 1. Clone and Configure Environment Variables
 ```powershell
-git clone <your-repository-url> DataFlow
+git clone https://github.com/Sushankmarathiya/DataFlow.git DataFlow
 cd DataFlow
 Copy-Item .env.example .env
 ```
