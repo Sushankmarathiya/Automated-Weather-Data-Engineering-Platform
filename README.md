@@ -72,7 +72,7 @@ DATAFLOW isolates conflicting Python dependency trees intentionally:
 ## Project Structure
 
 ```text
-DataFlow/
+Automated-Weather-Data-Engineering-Platform/
 ├── airflow/
 │   └── dags/                  # Airflow DAG definitions (weather_data_pipeline)
 ├── ingestion/                 # Open-Meteo API client, extraction & Bronze storage
