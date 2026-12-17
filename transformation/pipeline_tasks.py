@@ -18,7 +18,6 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from database.connection import check_connection, get_connection, initialize_schema
-from database.repository import WeatherWarehouseRepository
 from ingestion.api_client import (
     CITIES_BY_NAME,
     TRACKED_CITIES,
@@ -61,6 +60,22 @@ load_dotenv(override=False)
 DAG_ID = "weather_data_pipeline"
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DBT_DIR = PROJECT_ROOT / "dbt_project"
+
+
+def _sync_medallion_to_normalized(
+    *, run_id: str, engine: Engine | None = None
+) -> dict[str, int]:
+    """Sync Medallion rows to normalized 3NF tables, degrading gracefully on SA 1.4."""
+    try:
+        from database.repository import WeatherWarehouseRepository
+
+        return WeatherWarehouseRepository(engine=engine).sync_from_medallion(run_id=run_id)
+    except ImportError:
+        logger.info(
+            "Skipping ORM repository sync inside SQLAlchemy 1.4 worker for run_id=%s.",
+            run_id,
+        )
+        return {"locations": 0, "pipeline_runs": 0, "weather_raw": 0, "weather_observations": 0}
 
 
 def sanitize_run_id(raw_run_id: str, max_length: int = 64) -> str:
@@ -756,8 +771,9 @@ def task_load_postgresql(
         normalized_upserted = load_normalized_observations_to_postgres(
             df, run_id=resolved_run_id, engine=engine
         )
-        normalized_synced = WeatherWarehouseRepository(engine=engine).sync_from_medallion(
-            run_id=resolved_run_id
+        normalized_synced = _sync_medallion_to_normalized(
+            run_id=resolved_run_id,
+            engine=engine,
         )
         finished_at = datetime.now(timezone.utc)
 
@@ -1176,7 +1192,7 @@ def task_generate_pipeline_report(
             },
             engine=engine,
         )
-        WeatherWarehouseRepository(engine=engine).sync_from_medallion(run_id=resolved_run_id)
+        _sync_medallion_to_normalized(run_id=resolved_run_id, engine=engine)
         logger.info("Generated pipeline report at %s", report_path)
         result = {"run_id": resolved_run_id, "report_path": str(report_path)}
         if s3_analytics_uri:

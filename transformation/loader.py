@@ -14,7 +14,6 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from database.connection import get_connection, get_engine
-from database.repository import WeatherWarehouseRepository
 from ingestion.config import S3DataLakeConfig
 from ingestion.logging_config import log_structured_event
 from ingestion.s3_storage import S3DataLakeStorage
@@ -378,8 +377,17 @@ def load_normalized_observations_to_postgres(
     if not payloads:
         return 0
 
-    repo = WeatherWarehouseRepository(engine=engine)
-    upserted = repo.bulk_upsert_weather_observations(payloads, chunk_size=batch_size)
+    try:
+        from database.repository import WeatherWarehouseRepository
+
+        repo = WeatherWarehouseRepository(engine=engine)
+        upserted = repo.bulk_upsert_weather_observations(payloads, chunk_size=batch_size)
+    except ImportError:
+        # Airflow 2.10 worker containers run SQLAlchemy 1.4, where SA 2.0 DeclarativeBase
+        # is unavailable; fall back to a parameterized psycopg2 batch UPSERT.
+        upserted = _fallback_upsert_weather_observations(
+            payloads, engine=engine, batch_size=batch_size
+        )
     log_structured_event(
         logger,
         logging.INFO,
@@ -389,3 +397,79 @@ def load_normalized_observations_to_postgres(
         rows=upserted,
     )
     return upserted
+
+
+def _fallback_upsert_weather_observations(
+    payloads: list[dict[str, Any]],
+    *,
+    engine: Engine | None = None,
+    batch_size: int = 1000,
+) -> int:
+    """SQLAlchemy-version-agnostic batch UPSERT into public.weather_observations."""
+    deduped: dict[tuple[int, Any, str], dict[str, Any]] = {}
+    for row in payloads:
+        key = (int(row["location_id"]), row["observed_at"], str(row["data_type"]))
+        deduped[key] = row
+
+    rows = []
+    for r in deduped.values():
+        obs_at = r["observed_at"]
+        obs_date = obs_at.date() if hasattr(obs_at, "date") else obs_at
+        rows.append(
+            (
+                r["location_id"],
+                r["raw_id"],
+                r["pipeline_run_pk"],
+                r["run_id"],
+                obs_at,
+                obs_date,
+                r["data_type"],
+                r["temperature_c"],
+                r["relative_humidity_pct"],
+                r["precipitation_mm"],
+                r["rain_mm"],
+                r["wind_speed_kmh"],
+                r["wind_direction_deg"],
+                r["surface_pressure_hpa"],
+                r["pressure_msl_hpa"],
+                r["weather_code"],
+                r["weather_condition"],
+                r["ingested_at"],
+            )
+        )
+
+    upsert_sql = """
+        INSERT INTO public.weather_observations (
+            location_id, raw_id, pipeline_run_pk, run_id, observed_at, observation_date,
+            data_type, temperature_c, relative_humidity_pct, precipitation_mm, rain_mm,
+            wind_speed_kmh, wind_direction_deg, surface_pressure_hpa, pressure_msl_hpa,
+            weather_code, weather_condition, ingested_at
+        )
+        VALUES %s
+        ON CONFLICT (location_id, observed_at, data_type) DO UPDATE SET
+            run_id = EXCLUDED.run_id,
+            temperature_c = EXCLUDED.temperature_c,
+            relative_humidity_pct = EXCLUDED.relative_humidity_pct,
+            precipitation_mm = EXCLUDED.precipitation_mm,
+            rain_mm = EXCLUDED.rain_mm,
+            wind_speed_kmh = EXCLUDED.wind_speed_kmh,
+            wind_direction_deg = EXCLUDED.wind_direction_deg,
+            surface_pressure_hpa = EXCLUDED.surface_pressure_hpa,
+            pressure_msl_hpa = EXCLUDED.pressure_msl_hpa,
+            weather_code = EXCLUDED.weather_code,
+            weather_condition = EXCLUDED.weather_condition,
+            ingested_at = EXCLUDED.ingested_at,
+            updated_at = NOW()
+    """
+    target_engine = engine or get_engine()
+    raw_conn = target_engine.raw_connection()
+    try:
+        with raw_conn.cursor() as cursor:
+            execute_values(cursor, upsert_sql, rows, page_size=batch_size)
+        raw_conn.commit()
+    except Exception:
+        raw_conn.rollback()
+        raise
+    finally:
+        raw_conn.close()
+    return len(rows)

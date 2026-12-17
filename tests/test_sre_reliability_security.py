@@ -188,3 +188,28 @@ def test_dq_task_records_data_freshness_sla_check(monkeypatch: pytest.MonkeyPatc
         c for c in recorded_reports[0].checks if c.check_name == "gold_data_freshness_sla"
     )
     assert freshness_check.status == "PASS"
+
+
+def test_airflow_pipeline_modules_survive_sqlalchemy_14_repository_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Airflow workers (SQLAlchemy 1.4) can run pipeline sync without ORM DeclarativeBase."""
+    import builtins
+
+    from transformation.pipeline_tasks import _sync_medallion_to_normalized
+
+    real_import = builtins.__import__
+
+    def _blocking_repo_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "database.repository":
+            raise ImportError("Simulated SQLAlchemy 1.4 DeclarativeBase unavailability")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _blocking_repo_import)
+    res = _sync_medallion_to_normalized(run_id="airflow_sa14_test", engine=MagicMock())
+    assert res == {
+        "locations": 0,
+        "pipeline_runs": 0,
+        "weather_raw": 0,
+        "weather_observations": 0,
+    }

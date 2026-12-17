@@ -112,7 +112,8 @@ services:
       - |
         set -euo pipefail
         airflow db migrate
-        if ! airflow users list 2>/dev/null | grep -qw "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}"; then
+        existing_users="$$(airflow users list 2>/dev/null || true)"
+        if ! printf '%s\n' "$${existing_users}" | grep -qw "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}"; then
           airflow users create \
             --username "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
             --firstname "${AIRFLOW_ADMIN_FIRSTNAME:-Admin}" \

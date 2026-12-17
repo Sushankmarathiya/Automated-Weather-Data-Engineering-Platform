@@ -18,7 +18,6 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from database.connection import get_connection, initialize_schema, reset_engine
-from database.repository import WeatherWarehouseRepository
 from ingestion.api_client import OpenMeteoClient
 from ingestion.extract import (
     ExtractionMode,
@@ -387,6 +386,8 @@ def run_etl_pipeline(
     )
 
     if write_to_db:
+        from database.repository import WeatherWarehouseRepository
+
         WeatherWarehouseRepository(engine=engine).upsert_pipeline_run(
             run_id=resolved_run_id,
             status="SUCCESS",
