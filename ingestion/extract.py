@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -24,16 +23,25 @@ from ingestion.api_client import (
     RawExtractionPayload,
     resolve_cities,
 )
+from ingestion.config import S3DataLakeConfig
+from ingestion.exceptions import ExtractionError
+from ingestion.logging_config import configure_logging, log_structured_event
 from ingestion.raw_storage import BronzeSaveResult, persist_bronze_record
+from ingestion.s3_storage import S3DataLakeStorage
 
 logger = logging.getLogger(__name__)
 load_dotenv(override=False)
 
 ExtractionMode = Literal["forecast", "archive", "both"]
 
-
-class ExtractionError(RuntimeError):
-    """Raised when one or more city extractions fail."""
+__all__ = [
+    "ExtractionError",
+    "ExtractionMode",
+    "ExtractionSummary",
+    "configure_logging",
+    "extract_weather_data",
+    "generate_run_id",
+]
 
 
 @dataclass
@@ -67,6 +75,14 @@ class ExtractionSummary:
     def raw_ids(self) -> list[int]:
         return [r.raw_id for r in self.results if r.raw_id is not None]
 
+    @property
+    def s3_uploaded_count(self) -> int:
+        return sum(1 for r in self.results if r.s3_uploaded)
+
+    @property
+    def lake_fallback_count(self) -> int:
+        return sum(1 for r in self.results if r.lake_fallback_path is not None)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
@@ -78,42 +94,11 @@ class ExtractionSummary:
             "db_inserted_count": self.db_inserted_count,
             "db_deduplicated_count": self.db_deduplicated_count,
             "files_written_count": self.files_written_count,
+            "s3_uploaded_count": self.s3_uploaded_count,
+            "lake_fallback_count": self.lake_fallback_count,
             "raw_ids": self.raw_ids,
             "errors": self.errors,
         }
-
-
-def configure_logging(
-    log_dir: Path | str | None = None,
-    level: str | None = None,
-) -> None:
-    """Configure console and file logging idempotently."""
-    resolved_level = (level or os.getenv("LOG_LEVEL", "INFO")).upper()
-    resolved_dir = Path(log_dir or os.getenv("LOG_DIR", "logs"))
-    resolved_dir.mkdir(parents=True, exist_ok=True)
-    log_file = resolved_dir / "dataflow.log"
-
-    root_logger = logging.getLogger()
-    root_logger.setLevel(getattr(logging, resolved_level, logging.INFO))
-
-    formatter = logging.Formatter(
-        "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%SZ",
-    )
-
-    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) for h in root_logger.handlers):
-        stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(formatter)
-        root_logger.addHandler(stream_handler)
-
-    target_resolved = str(log_file.resolve())
-    if not any(
-        isinstance(h, logging.FileHandler) and str(Path(h.baseFilename).resolve()) == target_resolved
-        for h in root_logger.handlers
-    ):
-        file_handler = logging.FileHandler(log_file, encoding="utf-8")
-        file_handler.setFormatter(formatter)
-        root_logger.addHandler(file_handler)
 
 
 def generate_run_id(prefix: str = "manual") -> str:
@@ -197,6 +182,50 @@ def _log_execution_finish(
         )
 
 
+def _safe_log_execution_start(
+    *,
+    run_id: str,
+    dag_id: str,
+    task_name: str,
+    started_at: datetime,
+    engine: Engine | None = None,
+) -> int | None:
+    try:
+        return _log_execution_start(
+            run_id=run_id,
+            dag_id=dag_id,
+            task_name=task_name,
+            started_at=started_at,
+            engine=engine,
+        )
+    except Exception:
+        log_structured_event(
+            logger,
+            logging.WARNING,
+            "monitoring_start_log_failed",
+            "Failed to record STARTED monitoring telemetry; continuing extraction.",
+            exc_info=True,
+            run_id=run_id,
+            task_name=task_name,
+        )
+        return None
+
+
+def _safe_log_execution_finish(**kwargs: Any) -> None:
+    try:
+        _log_execution_finish(**kwargs)
+    except Exception:
+        log_structured_event(
+            logger,
+            logging.WARNING,
+            "monitoring_finish_log_failed",
+            "Failed to update pipeline_execution_logs; preserving original task outcome.",
+            exc_info=True,
+            execution_id=kwargs.get("execution_id"),
+            status=kwargs.get("status"),
+        )
+
+
 def _resolve_archive_dates(
     start_date: date | str | None,
     end_date: date | str | None,
@@ -233,6 +262,8 @@ def extract_weather_data(
     write_to_db: bool = True,
     log_execution: bool = True,
     fail_on_partial_error: bool = True,
+    s3_storage: S3DataLakeStorage | None = None,
+    write_to_s3: bool | None = None,
 ) -> ExtractionSummary:
     """Extract weather payloads from Open-Meteo for tracked cities and persist to Bronze."""
     resolved_run_id = run_id or generate_run_id()
@@ -250,7 +281,7 @@ def extract_weather_data(
 
     execution_id: int | None = None
     if write_to_db and log_execution:
-        execution_id = _log_execution_start(
+        execution_id = _safe_log_execution_start(
             run_id=resolved_run_id,
             dag_id=dag_id,
             task_name="extract_weather_data",
@@ -264,13 +295,30 @@ def extract_weather_data(
     owns_client = client is None
     active_client = client or OpenMeteoClient(config=OpenMeteoConfig.from_env())
 
+    use_s3 = (
+        write_to_s3
+        if write_to_s3 is not None
+        else (s3_storage is not None or S3DataLakeConfig.from_env().enabled)
+    )
+    active_s3 = (s3_storage or S3DataLakeStorage()) if use_s3 else None
+
     try:
         for endpoint in modes_to_run:
-            can_batch = (
+            completed_cities: set[str] = set()
+            supports_batch = (
                 len(target_cities) > 6
-                and type(active_client).fetch_forecasts_batch is OpenMeteoClient.fetch_forecasts_batch
+                and (
+                    (
+                        endpoint == "forecast"
+                        and type(active_client).fetch_forecasts_batch is OpenMeteoClient.fetch_forecasts_batch
+                    )
+                    or (
+                        endpoint == "archive"
+                        and type(active_client).fetch_historical_batch is OpenMeteoClient.fetch_historical_batch
+                    )
+                )
             )
-            if can_batch:
+            if supports_batch:
                 try:
                     if endpoint == "forecast":
                         batch_extractions = active_client.fetch_forecasts_batch(target_cities)
@@ -287,17 +335,28 @@ def extract_weather_data(
                             engine=engine,
                             write_to_disk=write_to_disk,
                             write_to_db=write_to_db,
+                            s3_storage=active_s3,
+                            write_to_s3=use_s3,
                         )
                         results.append(saved)
+                        completed_cities.add(extraction.city.city_name)
                     continue
                 except Exception as exc:
-                    logger.warning(
-                        "Batch %s extraction failed (%s); falling back to per-city requests.",
-                        endpoint,
-                        exc,
+                    log_structured_event(
+                        logger,
+                        logging.WARNING,
+                        "batch_extraction_fallback",
+                        f"Batch {endpoint} extraction failed ({exc}); falling back to per-city requests.",
+                        run_id=resolved_run_id,
+                        endpoint_type=endpoint,
+                        already_persisted=len(completed_cities),
+                        error=str(exc),
                     )
 
-            for city in target_cities:
+            remaining_cities = [
+                city for city in target_cities if city.city_name not in completed_cities
+            ]
+            for city in remaining_cities:
                 key = f"{city.city_name}:{endpoint}"
                 try:
                     extraction: RawExtractionPayload
@@ -316,10 +375,22 @@ def extract_weather_data(
                         engine=engine,
                         write_to_disk=write_to_disk,
                         write_to_db=write_to_db,
+                        s3_storage=active_s3,
+                        write_to_s3=use_s3,
                     )
                     results.append(saved)
                 except Exception as exc:
-                    logger.exception("Failed extraction for %s", key)
+                    log_structured_event(
+                        logger,
+                        logging.ERROR,
+                        "city_extraction_failed",
+                        f"Failed extraction for {key}: {exc}",
+                        exc_info=True,
+                        run_id=resolved_run_id,
+                        city=city.city_name,
+                        endpoint_type=endpoint,
+                        error=str(exc),
+                    )
                     errors[key] = str(exc)
     finally:
         if owns_client:
@@ -337,7 +408,7 @@ def extract_weather_data(
 
     failed = bool(errors) and (fail_on_partial_error or not results)
     if write_to_db and log_execution:
-        _log_execution_finish(
+        _safe_log_execution_finish(
             execution_id=execution_id,
             status="FAILED" if failed else "SUCCESS",
             started_at=started_at,
@@ -354,13 +425,18 @@ def extract_weather_data(
             f"Weather extraction failed for {len(errors)} target(s): {errors}"
         )
 
-    logger.info(
-        "Extraction run %s completed: %d city-endpoints, %d hourly records (%d DB inserts, %d deduplicated).",
-        resolved_run_id,
-        len(results),
-        summary.total_hourly_records,
-        summary.db_inserted_count,
-        summary.db_deduplicated_count,
+    log_structured_event(
+        logger,
+        logging.INFO,
+        "extraction_run_completed",
+        f"Extraction run {resolved_run_id} completed: {len(results)} city-endpoints, "
+        f"{summary.total_hourly_records} hourly records.",
+        run_id=resolved_run_id,
+        mode=mode,
+        city_endpoints=len(results),
+        total_hourly_records=summary.total_hourly_records,
+        db_inserted_count=summary.db_inserted_count,
+        db_deduplicated_count=summary.db_deduplicated_count,
     )
     return summary
 
@@ -377,19 +453,28 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--cities",
         nargs="*",
         default=None,
-        help="Optional subset of city names (defaults to all 6 tracked cities).",
+        help="Optional subset of city names (defaults to all tracked cities).",
     )
     parser.add_argument("--start-date", default=None, help="Archive start date (YYYY-MM-DD).")
     parser.add_argument("--end-date", default=None, help="Archive end date (YYYY-MM-DD).")
     parser.add_argument("--run-id", default=None, help="Optional explicit run identifier.")
+    parser.add_argument(
+        "--log-format",
+        choices=["text", "json"],
+        default=None,
+        help="Override structured log format (default from LOG_FORMAT env var).",
+    )
     parser.add_argument("--no-db", action="store_true", help="Skip PostgreSQL persistence.")
     parser.add_argument("--no-disk", action="store_true", help="Skip local JSON file writes.")
+    s3_group = parser.add_mutually_exclusive_group()
+    s3_group.add_argument("--s3", action="store_true", dest="s3_flag", default=None, help="Force S3 Data Lake upload.")
+    s3_group.add_argument("--no-s3", action="store_false", dest="s3_flag", help="Disable S3 Data Lake upload.")
     return parser
 
 
 def main() -> None:
-    configure_logging()
     args = _build_cli_parser().parse_args()
+    configure_logging(log_format=args.log_format)
     summary = extract_weather_data(
         mode=args.mode,
         cities=args.cities,
@@ -398,6 +483,7 @@ def main() -> None:
         run_id=args.run_id,
         write_to_db=not args.no_db,
         write_to_disk=not args.no_disk,
+        write_to_s3=args.s3_flag,
     )
     print(json.dumps(summary.to_dict(), indent=2))
 

@@ -226,3 +226,21 @@ CREATE INDEX IF NOT EXISTS idx_dq_results_run_id
 
 CREATE INDEX IF NOT EXISTS idx_dq_results_status
     ON monitoring.data_quality_results (status);
+
+-- ==============================================================================
+-- LEAST-PRIVILEGE ANALYTICS / BI READ-ONLY ROLE
+-- ==============================================================================
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dataflow_readonly') THEN
+        CREATE ROLE dataflow_readonly NOLOGIN;
+    END IF;
+    GRANT USAGE ON SCHEMA gold, monitoring TO dataflow_readonly;
+    GRANT SELECT ON ALL TABLES IN SCHEMA gold TO dataflow_readonly;
+    GRANT SELECT ON ALL TABLES IN SCHEMA monitoring TO dataflow_readonly;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA gold GRANT SELECT ON TABLES TO dataflow_readonly;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA monitoring GRANT SELECT ON TABLES TO dataflow_readonly;
+EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'Skipping dataflow_readonly role grants due to insufficient privileges.';
+END $$;

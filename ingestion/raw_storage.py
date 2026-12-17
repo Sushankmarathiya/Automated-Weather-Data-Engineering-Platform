@@ -16,6 +16,8 @@ from sqlalchemy.engine import Engine
 
 from database.connection import get_connection
 from ingestion.api_client import RawExtractionPayload
+from ingestion.config import S3DataLakeConfig
+from ingestion.s3_storage import S3DataLakeStorage
 
 logger = logging.getLogger(__name__)
 load_dotenv(override=False)
@@ -35,6 +37,9 @@ class BronzeSaveResult:
     file_path: Path | None
     file_written: bool
     record_count: int
+    s3_uri: str | None = None
+    s3_uploaded: bool = False
+    lake_fallback_path: Path | None = None
 
 
 def get_bronze_dir(bronze_dir: Path | str | None = None) -> Path:
@@ -197,8 +202,10 @@ def persist_bronze_record(
     engine: Engine | None = None,
     write_to_disk: bool = True,
     write_to_db: bool = True,
+    s3_storage: S3DataLakeStorage | None = None,
+    write_to_s3: bool | None = None,
 ) -> BronzeSaveResult:
-    """Persist a single extracted payload to Bronze disk and/or PostgreSQL storage."""
+    """Persist a single extracted payload to Bronze disk, PostgreSQL, and S3 Data Lake."""
     digest = compute_payload_hash(extraction.payload)
 
     file_path: Path | None = None
@@ -210,6 +217,25 @@ def persist_bronze_record(
             bronze_dir=bronze_dir,
             payload_hash=digest,
         )
+
+    s3_uri: str | None = None
+    s3_uploaded = False
+    lake_fallback_path: Path | None = None
+    should_use_s3 = (
+        write_to_s3
+        if write_to_s3 is not None
+        else (s3_storage is not None or S3DataLakeConfig.from_env().enabled)
+    )
+    if should_use_s3:
+        active_s3 = s3_storage or S3DataLakeStorage()
+        lake_result = active_s3.upload_raw_weather(
+            extraction=extraction,
+            run_id=run_id,
+            payload_hash=digest,
+        )
+        s3_uri = lake_result.s3_uri
+        s3_uploaded = lake_result.uploaded_to_s3
+        lake_fallback_path = lake_result.local_path
 
     raw_id: int | None = None
     db_inserted = False
@@ -230,6 +256,9 @@ def persist_bronze_record(
         file_path=file_path,
         file_written=file_written,
         record_count=extraction.hourly_record_count,
+        s3_uri=s3_uri,
+        s3_uploaded=s3_uploaded,
+        lake_fallback_path=lake_fallback_path,
     )
 
 

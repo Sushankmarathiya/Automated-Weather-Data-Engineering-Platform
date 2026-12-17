@@ -1,27 +1,47 @@
-"""Silver transformation persistence and idempotent PostgreSQL warehouse loading."""
+"""Modular ETL coordinator combining Extract, Validate, Transform, and Load stages."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
-import os
+import signal
+import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
-import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
-from psycopg2.extras import execute_values
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from database.connection import get_connection, get_engine
-from ingestion.extract import configure_logging, generate_run_id
+from database.connection import get_connection, initialize_schema, reset_engine
+from database.repository import WeatherWarehouseRepository
+from ingestion.api_client import OpenMeteoClient
+from ingestion.extract import (
+    ExtractionMode,
+    configure_logging,
+    extract_weather_data,
+    generate_run_id,
+)
+from ingestion.logging_config import log_structured_event
 from ingestion.raw_storage import fetch_bronze_records
-from transformation.clean import SILVER_COLUMNS, clean_bronze_records
+from ingestion.s3_storage import S3DataLakeStorage
+from transformation.clean import SILVER_COLUMNS, SILVER_PG_COLUMNS, clean_bronze_records
+from transformation.config import ETLConfig
+from transformation.exceptions import ETLError, LoadError, TransformationError
+from transformation.loader import (
+    DEFAULT_SILVER_DIR,
+    get_silver_dir,
+    load_fact_weather_to_postgres,
+    load_normalized_observations_to_postgres,
+    load_silver_dataset,
+    load_silver_to_postgres,
+    refresh_daily_weather_summary,
+    save_silver_dataset,
+)
 from transformation.validation import (
     DataValidationError,
     ValidationReport,
@@ -33,7 +53,26 @@ from transformation.validation import (
 logger = logging.getLogger(__name__)
 load_dotenv(override=False)
 
-DEFAULT_SILVER_DIR = Path("data/silver")
+__all__ = [
+    "DEFAULT_SILVER_DIR",
+    "DataValidationError",
+    "ETLError",
+    "LoadError",
+    "SILVER_COLUMNS",
+    "SILVER_PG_COLUMNS",
+    "TransformationError",
+    "TransformationSummary",
+    "get_silver_dir",
+    "load_fact_weather_to_postgres",
+    "load_normalized_observations_to_postgres",
+    "load_silver_dataset",
+    "load_silver_to_postgres",
+    "refresh_daily_weather_summary",
+    "run_etl_pipeline",
+    "save_silver_dataset",
+    "transform_and_load",
+    "validate_bronze_step",
+]
 
 
 @dataclass(frozen=True)
@@ -51,6 +90,7 @@ class TransformationSummary:
     silver_validation_passed: bool
     started_at: datetime
     finished_at: datetime
+    normalized_rows_upserted: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -60,238 +100,13 @@ class TransformationSummary:
             "silver_rows_upserted": self.silver_rows_upserted,
             "fact_rows_upserted": self.fact_rows_upserted,
             "daily_summary_rows_upserted": self.daily_summary_rows_upserted,
+            "normalized_rows_upserted": self.normalized_rows_upserted,
             "silver_file_path": str(self.silver_file_path) if self.silver_file_path else None,
             "raw_validation_passed": self.raw_validation_passed,
             "silver_validation_passed": self.silver_validation_passed,
             "started_at": self.started_at.isoformat(),
             "finished_at": self.finished_at.isoformat(),
         }
-
-
-def get_silver_dir(silver_dir: Path | str | None = None) -> Path:
-    """Resolve the Silver directory path from argument or DATA_SILVER_DIR env var."""
-    if silver_dir is not None:
-        return Path(silver_dir)
-    return Path(os.getenv("DATA_SILVER_DIR", str(DEFAULT_SILVER_DIR)).strip() or DEFAULT_SILVER_DIR)
-
-
-def save_silver_dataset(
-    df: pd.DataFrame,
-    run_id: str,
-    silver_dir: Path | str | None = None,
-) -> Path:
-    """Persist cleaned Silver DataFrame to Parquet atomically."""
-    if df.empty:
-        raise ValueError("Cannot save an empty Silver DataFrame.")
-
-    base_dir = get_silver_dir(silver_dir)
-    base_dir.mkdir(parents=True, exist_ok=True)
-
-    file_path = base_dir / f"weather_silver_{run_id}.parquet"
-    tmp_path = base_dir / f".weather_silver_{run_id}.parquet.tmp"
-    df.to_parquet(tmp_path, index=False, engine="pyarrow")
-    tmp_path.replace(file_path)
-
-    latest_path = base_dir / "latest_weather_silver.parquet"
-    latest_tmp = base_dir / ".latest_weather_silver.parquet.tmp"
-    df.to_parquet(latest_tmp, index=False, engine="pyarrow")
-    latest_tmp.replace(latest_path)
-
-    logger.info("Saved %d Silver rows to %s", len(df), file_path)
-    return file_path
-
-
-def load_silver_dataset(file_path: Path | str) -> pd.DataFrame:
-    """Load a persisted Silver Parquet file into a DataFrame."""
-    path = Path(file_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Silver dataset file not found: {path}")
-    return pd.read_parquet(path, engine="pyarrow")
-
-
-def _to_py_scalar(value: Any) -> Any:
-    """Convert Pandas/NumPy scalar values safely to native Python types for psycopg2."""
-    if value is None or pd.isna(value):
-        return None
-    if isinstance(value, pd.Timestamp):
-        return value.to_pydatetime()
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        return float(value)
-    if isinstance(value, (np.bool_,)):
-        return bool(value)
-    return value
-
-
-def load_silver_to_postgres(
-    df: pd.DataFrame,
-    engine: Engine | None = None,
-) -> int:
-    """Idempotently upsert cleaned Silver records into silver.stg_weather."""
-    if df.empty:
-        logger.warning("Empty Silver DataFrame passed to load_silver_to_postgres; 0 rows loaded.")
-        return 0
-
-    missing_cols = [c for c in SILVER_COLUMNS if c not in df.columns]
-    if missing_cols:
-        raise ValueError(f"Silver DataFrame missing required columns: {missing_cols}")
-
-    ordered_df = df[list(SILVER_COLUMNS)]
-    rows = [
-        tuple(_to_py_scalar(val) for val in row)
-        for row in ordered_df.itertuples(index=False, name=None)
-    ]
-
-    upsert_sql = """
-        INSERT INTO silver.stg_weather (
-            raw_id,
-            run_id,
-            city_name,
-            latitude,
-            longitude,
-            observed_at,
-            temperature_c,
-            relative_humidity_pct,
-            precipitation_mm,
-            wind_speed_kmh,
-            weather_code,
-            data_type,
-            ingested_at
-        )
-        VALUES %s
-        ON CONFLICT (city_name, observed_at, data_type) DO UPDATE SET
-            raw_id = EXCLUDED.raw_id,
-            run_id = EXCLUDED.run_id,
-            latitude = EXCLUDED.latitude,
-            longitude = EXCLUDED.longitude,
-            temperature_c = EXCLUDED.temperature_c,
-            relative_humidity_pct = EXCLUDED.relative_humidity_pct,
-            precipitation_mm = EXCLUDED.precipitation_mm,
-            wind_speed_kmh = EXCLUDED.wind_speed_kmh,
-            weather_code = EXCLUDED.weather_code,
-            ingested_at = EXCLUDED.ingested_at,
-            updated_at = NOW()
-    """
-
-    target_engine = engine or get_engine()
-    raw_conn = target_engine.raw_connection()
-    try:
-        with raw_conn.cursor() as cursor:
-            execute_values(cursor, upsert_sql, rows, page_size=2000)
-        raw_conn.commit()
-    except Exception:
-        raw_conn.rollback()
-        logger.exception("Failed upserting Silver rows into silver.stg_weather")
-        raise
-    finally:
-        raw_conn.close()
-
-    logger.info("Upserted %d rows into silver.stg_weather", len(rows))
-    return len(rows)
-
-
-def load_fact_weather_to_postgres(
-    run_id: str | None = None,
-    engine: Engine | None = None,
-) -> int:
-    """Idempotently load silver.stg_weather rows joined with gold.dim_city into gold.fact_weather."""
-    upsert_sql = text(
-        """
-        INSERT INTO gold.fact_weather (
-            city_id,
-            observed_at,
-            observation_date,
-            temperature_c,
-            relative_humidity_pct,
-            precipitation_mm,
-            wind_speed_kmh,
-            weather_code,
-            data_type,
-            run_id
-        )
-        SELECT
-            dc.city_id,
-            sw.observed_at,
-            (sw.observed_at AT TIME ZONE 'UTC')::DATE AS observation_date,
-            sw.temperature_c,
-            sw.relative_humidity_pct,
-            sw.precipitation_mm,
-            sw.wind_speed_kmh,
-            sw.weather_code,
-            sw.data_type,
-            sw.run_id
-        FROM silver.stg_weather sw
-        INNER JOIN gold.dim_city dc
-            ON LOWER(sw.city_name) = LOWER(dc.city_name)
-        WHERE (:run_id IS NULL OR sw.run_id = :run_id)
-        ON CONFLICT (city_id, observed_at, data_type) DO UPDATE SET
-            temperature_c = EXCLUDED.temperature_c,
-            relative_humidity_pct = EXCLUDED.relative_humidity_pct,
-            precipitation_mm = EXCLUDED.precipitation_mm,
-            wind_speed_kmh = EXCLUDED.wind_speed_kmh,
-            weather_code = EXCLUDED.weather_code,
-            run_id = EXCLUDED.run_id,
-            updated_at = NOW()
-        """
-    )
-
-    with get_connection(engine=engine) as conn:
-        result = conn.execute(upsert_sql, {"run_id": run_id})
-        affected = int(result.rowcount or 0)
-
-    logger.info("Upserted %d rows into gold.fact_weather (run_id=%s)", affected, run_id)
-    return affected
-
-
-def refresh_daily_weather_summary(engine: Engine | None = None) -> int:
-    """Recompute and upsert gold.daily_weather_summary from gold.fact_weather."""
-    upsert_sql = text(
-        """
-        INSERT INTO gold.daily_weather_summary (
-            city_id,
-            summary_date,
-            avg_temperature_c,
-            min_temperature_c,
-            max_temperature_c,
-            avg_humidity_pct,
-            total_precipitation_mm,
-            avg_wind_speed_kmh,
-            max_wind_speed_kmh,
-            record_count
-        )
-        SELECT
-            city_id,
-            observation_date AS summary_date,
-            ROUND(AVG(temperature_c)::NUMERIC, 2)::DOUBLE PRECISION AS avg_temperature_c,
-            ROUND(MIN(temperature_c)::NUMERIC, 2)::DOUBLE PRECISION AS min_temperature_c,
-            ROUND(MAX(temperature_c)::NUMERIC, 2)::DOUBLE PRECISION AS max_temperature_c,
-            ROUND(AVG(relative_humidity_pct)::NUMERIC, 2)::DOUBLE PRECISION AS avg_humidity_pct,
-            ROUND(COALESCE(SUM(precipitation_mm), 0)::NUMERIC, 2)::DOUBLE PRECISION AS total_precipitation_mm,
-            ROUND(AVG(wind_speed_kmh)::NUMERIC, 2)::DOUBLE PRECISION AS avg_wind_speed_kmh,
-            ROUND(MAX(wind_speed_kmh)::NUMERIC, 2)::DOUBLE PRECISION AS max_wind_speed_kmh,
-            COUNT(*)::INTEGER AS record_count
-        FROM gold.fact_weather
-        GROUP BY city_id, observation_date
-        ON CONFLICT (city_id, summary_date) DO UPDATE SET
-            avg_temperature_c = EXCLUDED.avg_temperature_c,
-            min_temperature_c = EXCLUDED.min_temperature_c,
-            max_temperature_c = EXCLUDED.max_temperature_c,
-            avg_humidity_pct = EXCLUDED.avg_humidity_pct,
-            total_precipitation_mm = EXCLUDED.total_precipitation_mm,
-            avg_wind_speed_kmh = EXCLUDED.avg_wind_speed_kmh,
-            max_wind_speed_kmh = EXCLUDED.max_wind_speed_kmh,
-            record_count = EXCLUDED.record_count,
-            updated_at = NOW()
-        """
-    )
-
-    with get_connection(engine=engine) as conn:
-        result = conn.execute(upsert_sql)
-        affected = int(result.rowcount or 0)
-
-    logger.info("Upserted %d rows into gold.daily_weather_summary", affected)
-    return affected
 
 
 def _insert_execution_log(
@@ -379,8 +194,11 @@ def transform_and_load(
     write_to_disk: bool = True,
     write_to_db: bool = True,
     raw_records: list[dict[str, Any]] | None = None,
+    etl_config: ETLConfig | None = None,
+    s3_storage: S3DataLakeStorage | None = None,
 ) -> TransformationSummary:
-    """Execute Bronze validation, Silver cleaning, Silver validation, and warehouse loading."""
+    """Execute Bronze validation, Silver transformation, DQ validation, and warehouse load."""
+    cfg = etl_config or ETLConfig.from_env()
     resolved_run_id = run_id or source_run_id or generate_run_id(prefix="transform")
     started_at = datetime.now(timezone.utc)
 
@@ -388,6 +206,7 @@ def transform_and_load(
     silver_rows_upserted = 0
     fact_rows_upserted = 0
     daily_rows_upserted = 0
+    normalized_rows_upserted = 0
     silver_file_path: Path | None = None
     raw_report: ValidationReport | None = None
     silver_report: ValidationReport | None = None
@@ -410,10 +229,14 @@ def transform_and_load(
             failed = [c.check_name for c in raw_report.failed_checks]
             raise DataValidationError(f"Raw Bronze validation failed: {failed}")
 
-        silver_df = clean_bronze_records(records, run_id=resolved_run_id)
+        silver_df: pd.DataFrame = clean_bronze_records(
+            records, run_id=resolved_run_id, config=cfg
+        )
         silver_rows_processed = len(silver_df)
 
-        silver_report = validate_silver_dataframe(silver_df, run_id=resolved_run_id)
+        silver_report = validate_silver_dataframe(
+            silver_df, run_id=resolved_run_id, config=cfg
+        )
         if write_to_db:
             record_data_quality_results(silver_report, engine=engine)
         if not silver_report.is_valid:
@@ -424,16 +247,32 @@ def transform_and_load(
             silver_file_path = save_silver_dataset(
                 silver_df,
                 run_id=resolved_run_id,
-                silver_dir=silver_dir,
+                silver_dir=silver_dir or cfg.silver_dir,
+                s3_storage=s3_storage,
+                partition_dt=started_at,
             )
 
         if write_to_db:
-            silver_rows_upserted = load_silver_to_postgres(silver_df, engine=engine)
+            silver_rows_upserted = load_silver_to_postgres(
+                silver_df,
+                engine=engine,
+                batch_size=cfg.db_batch_size,
+            )
             fact_rows_upserted = load_fact_weather_to_postgres(
                 run_id=resolved_run_id,
                 engine=engine,
             )
-            daily_rows_upserted = refresh_daily_weather_summary(engine=engine)
+            daily_rows_upserted = refresh_daily_weather_summary(
+                engine=engine,
+                run_id=resolved_run_id,
+            )
+            if cfg.sync_normalized_schema:
+                normalized_rows_upserted = load_normalized_observations_to_postgres(
+                    silver_df,
+                    run_id=resolved_run_id,
+                    engine=engine,
+                    batch_size=cfg.db_batch_size,
+                )
 
         finished_at = datetime.now(timezone.utc)
         summary = TransformationSummary(
@@ -443,6 +282,7 @@ def transform_and_load(
             silver_rows_upserted=silver_rows_upserted,
             fact_rows_upserted=fact_rows_upserted,
             daily_summary_rows_upserted=daily_rows_upserted,
+            normalized_rows_upserted=normalized_rows_upserted,
             silver_file_path=silver_file_path,
             raw_validation_passed=raw_report.is_valid,
             silver_validation_passed=silver_report.is_valid,
@@ -464,6 +304,16 @@ def transform_and_load(
                 engine=engine,
             )
 
+        log_structured_event(
+            logger,
+            logging.INFO,
+            "transform_and_load_completed",
+            f"Completed ETL Transform+Load for run_id={resolved_run_id}",
+            run_id=resolved_run_id,
+            silver_rows=silver_rows_processed,
+            fact_upserted=fact_rows_upserted,
+            normalized_upserted=normalized_rows_upserted,
+        )
         return summary
     except Exception as exc:
         finished_at = datetime.now(timezone.utc)
@@ -486,8 +336,90 @@ def transform_and_load(
         raise
 
 
+def run_etl_pipeline(
+    *,
+    mode: ExtractionMode = "forecast",
+    cities: list[str] | tuple[str, ...] | None = None,
+    start_date: date | str | None = None,
+    end_date: date | str | None = None,
+    run_id: str | None = None,
+    bronze_dir: Path | str | None = None,
+    silver_dir: Path | str | None = None,
+    client: OpenMeteoClient | None = None,
+    engine: Engine | None = None,
+    s3_storage: S3DataLakeStorage | None = None,
+    write_to_disk: bool = True,
+    write_to_db: bool = True,
+    write_to_s3: bool | None = None,
+    ensure_schema: bool = False,
+) -> dict[str, Any]:
+    """Run the complete end-to-end Extract -> Validate -> Transform -> Load ETL pipeline."""
+    resolved_run_id = run_id or generate_run_id(prefix="etl")
+    started_at = datetime.now(timezone.utc)
+
+    if write_to_db and ensure_schema:
+        initialize_schema(engine=engine)
+
+    extraction = extract_weather_data(
+        mode=mode,
+        cities=cities,
+        start_date=start_date,
+        end_date=end_date,
+        run_id=resolved_run_id,
+        bronze_dir=bronze_dir,
+        client=client,
+        engine=engine,
+        write_to_disk=write_to_disk,
+        write_to_db=write_to_db,
+        log_execution=write_to_db,
+        s3_storage=s3_storage,
+        write_to_s3=write_to_s3,
+    )
+
+    transform_summary = transform_and_load(
+        run_id=resolved_run_id,
+        source_run_id=resolved_run_id if write_to_db else None,
+        silver_dir=silver_dir,
+        engine=engine,
+        write_to_disk=write_to_disk,
+        write_to_db=write_to_db,
+        s3_storage=s3_storage,
+    )
+
+    if write_to_db:
+        WeatherWarehouseRepository(engine=engine).upsert_pipeline_run(
+            run_id=resolved_run_id,
+            status="SUCCESS",
+            trigger_source="etl_cli",
+            started_at=started_at,
+            finished_at=datetime.now(timezone.utc),
+            records_extracted=extraction.total_hourly_records,
+            records_processed=transform_summary.silver_rows_processed,
+            records_loaded=transform_summary.fact_rows_upserted,
+            metadata_json={
+                "extraction": extraction.to_dict(),
+                "transformation": transform_summary.to_dict(),
+            },
+        )
+
+    return {
+        "run_id": resolved_run_id,
+        "extraction": extraction.to_dict(),
+        "transformation": transform_summary.to_dict(),
+    }
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="DATAFLOW Silver Transformation & Load CLI")
+    parser = argparse.ArgumentParser(description="DATAFLOW Modular ETL Pipeline Runner")
+    parser.add_argument(
+        "--full-pipeline",
+        action="store_true",
+        help="Run complete Extract -> Validate -> Transform -> Load flow instead of Transform+Load only.",
+    )
+    parser.add_argument("--mode", choices=["forecast", "archive", "both"], default="forecast")
+    parser.add_argument("--cities", nargs="*", default=None)
+    parser.add_argument("--start-date", default=None)
+    parser.add_argument("--end-date", default=None)
     parser.add_argument("--run-id", default=None, help="Run ID to tag transformed records.")
     parser.add_argument(
         "--source-run-id",
@@ -501,21 +433,70 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Optional Bronze endpoint type filter.",
     )
     parser.add_argument("--no-db", action="store_true", help="Skip PostgreSQL loads.")
-    parser.add_argument("--no-disk", action="store_true", help="Skip Silver Parquet writes.")
+    parser.add_argument("--no-disk", action="store_true", help="Skip Parquet/JSON disk writes.")
     return parser
+
+
+_shutdown_event = threading.Event()
+
+
+def install_graceful_shutdown_handlers(
+    on_signal: Callable[[int], None] | None = None,
+) -> threading.Event:
+    """Register SIGINT/SIGTERM handlers for graceful shutdown in CLI and container runs."""
+    _shutdown_event.clear()
+
+    def _handler(signum: int, _frame: Any) -> None:
+        _shutdown_event.set()
+        logger.warning("Received termination signal (%s); initiating graceful shutdown.", signum)
+        if on_signal is not None:
+            on_signal(signum)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handler)
+            except ValueError:
+                # Raised if called outside the main thread (e.g. inside worker threads/tests)
+                pass
+    return _shutdown_event
+
+
+def is_shutdown_requested() -> bool:
+    """Return True if SIGINT or SIGTERM has been received."""
+    return _shutdown_event.is_set()
 
 
 def main() -> None:
     configure_logging()
+    install_graceful_shutdown_handlers()
     args = _build_cli_parser().parse_args()
-    summary = transform_and_load(
-        run_id=args.run_id,
-        source_run_id=args.source_run_id,
-        endpoint_type=args.endpoint_type,
-        write_to_db=not args.no_db,
-        write_to_disk=not args.no_disk,
-    )
-    print(json.dumps(summary.to_dict(), indent=2))
+    try:
+        if args.full_pipeline:
+            output = run_etl_pipeline(
+                mode=args.mode,
+                cities=args.cities,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                run_id=args.run_id,
+                write_to_db=not args.no_db,
+                write_to_disk=not args.no_disk,
+                ensure_schema=not args.no_db,
+            )
+            print(json.dumps(output, indent=2))
+            return
+
+        summary = transform_and_load(
+            run_id=args.run_id,
+            source_run_id=args.source_run_id,
+            endpoint_type=args.endpoint_type,
+            write_to_db=not args.no_db,
+            write_to_disk=not args.no_disk,
+        )
+        print(json.dumps(summary.to_dict(), indent=2))
+    finally:
+        reset_engine()
 
 
 if __name__ == "__main__":

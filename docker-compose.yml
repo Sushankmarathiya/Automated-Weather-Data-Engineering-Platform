@@ -1,26 +1,36 @@
 # ==============================================================================
-# DATAFLOW — Docker Compose Stack
-# Services: PostgreSQL 16, Apache Airflow 2.10.5 (LocalExecutor), Streamlit
+# DATAFLOW — Production-Grade Docker Compose Infrastructure
+# ==============================================================================
+# Services:
+#   1. postgres            : DataFlow PostgreSQL 16 Data Warehouse
+#   2. airflow-metadata-db : Dedicated PostgreSQL 16 DB for Apache Airflow state
+#   3. airflow-init        : Idempotent Airflow metadata migration & admin setup
+#   4. airflow-webserver   : Apache Airflow Web UI (http://localhost:8080)
+#   5. airflow-scheduler   : Apache Airflow LocalExecutor DAG scheduler
+#   6. dataflow-app        : Standby DataFlow ETL, Alembic & dbt runtime container
+#   7. streamlit           : DATAFLOW Analytics UI (http://localhost:8501)
+#   8. localstack          : Optional local AWS S3 emulator (--profile aws-local)
 # ==============================================================================
 
-x-airflow-common: &airflow-common
+x-airflow-common:
+  &airflow-common
   build:
     context: .
     dockerfile: Dockerfile
     target: airflow
   env_file:
     - .env
-  environment: &airflow-common-env
+  environment:
+    &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-${POSTGRES_PASSWORD}}@airflow-metadata-db:5432/${AIRFLOW_DB_NAME:-airflow}
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
     POSTGRES_HOST: postgres
     POSTGRES_PORT: "5432"
-    DATA_BRONZE_DIR: /opt/airflow/project/data/bronze
-    DATA_SILVER_DIR: /opt/airflow/project/data/silver
-    LOG_DIR: /opt/airflow/project/logs
     DBT_PROJECT_DIR: /opt/airflow/project/dbt_project
     DBT_PROFILES_DIR: /opt/airflow/project/dbt_project
     DBT_TARGET: docker
@@ -35,31 +45,64 @@ x-airflow-common: &airflow-common
     - ./dbt_project:/opt/airflow/project/dbt_project
     - ./data:/opt/airflow/project/data
     - ./logs:/opt/airflow/project/logs
-  networks:
-    - dataflow-net
+  user: "${AIRFLOW_UID:-50000}:0"
 
 services:
+  # ----------------------------------------------------------------------------
+  # 1. PostgreSQL — DataFlow Analytical Warehouse
+  # ----------------------------------------------------------------------------
   postgres:
     image: postgres:16-alpine
     container_name: dataflow-postgres
     env_file:
       - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-dataflow_dw}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./database/init_databases.sh:/docker-entrypoint-initdb.d/01-init-databases.sh:ro
-      - ./database/schema.sql:/opt/dataflow/schema.sql:ro
+      - ./database/init_databases.sh:/docker-entrypoint-initdb.d/01_init_databases.sh:ro
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/02_schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-      interval: 5s
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
       timeout: 5s
-      retries: 12
-      start_period: 10s
+      retries: 6
+      start_period: 15s
     restart: unless-stopped
     networks:
-      - dataflow-net
+      - dataflow-backend
 
+  # ----------------------------------------------------------------------------
+  # 2. Airflow Metadata Database — Isolated PostgreSQL 16 State Store
+  # ----------------------------------------------------------------------------
+  airflow-metadata-db:
+    image: postgres:16-alpine
+    container_name: dataflow-airflow-db
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER:-airflow}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-${POSTGRES_PASSWORD}}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME:-airflow}
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - dataflow-backend
+
+  # ----------------------------------------------------------------------------
+  # 3. Airflow Init — Idempotent Metadata Schema Migration & Admin Bootstrap
+  # ----------------------------------------------------------------------------
   airflow-init:
     <<: *airflow-common
     container_name: dataflow-airflow-init
@@ -67,55 +110,145 @@ services:
     command:
       - -c
       - |
-        airflow db migrate &&
-        airflow users create \
-          --username "${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
-          --firstname Data \
-          --lastname Engineer \
-          --role Admin \
-          --email admin@dataflow.local \
-          --password "${_AIRFLOW_WWW_USER_PASSWORD}" || true
+        set -euo pipefail
+        airflow db migrate
+        if ! airflow users list 2>/dev/null | grep -qw "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}"; then
+          airflow users create \
+            --username "$${_AIRFLOW_WWW_USER_USERNAME:-airflow}" \
+            --firstname "${AIRFLOW_ADMIN_FIRSTNAME:-Admin}" \
+            --lastname "${AIRFLOW_ADMIN_LASTNAME:-User}" \
+            --role Admin \
+            --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" \
+            --password "$${_AIRFLOW_WWW_USER_PASSWORD}"
+        fi
     depends_on:
       postgres:
         condition: service_healthy
+      airflow-metadata-db:
+        condition: service_healthy
     restart: "no"
+    networks:
+      - dataflow-backend
 
+  # ----------------------------------------------------------------------------
+  # 4. Apache Airflow Webserver
+  # ----------------------------------------------------------------------------
   airflow-webserver:
     <<: *airflow-common
     container_name: dataflow-airflow-webserver
     command: webserver
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
-      interval: 15s
+      interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 30s
+      start_period: 45s
     depends_on:
       postgres:
+        condition: service_healthy
+      airflow-metadata-db:
         condition: service_healthy
       airflow-init:
         condition: service_completed_successfully
     restart: unless-stopped
+    networks:
+      - dataflow-backend
+      - dataflow-frontend
 
+  # ----------------------------------------------------------------------------
+  # 5. Apache Airflow Scheduler
+  # ----------------------------------------------------------------------------
   airflow-scheduler:
     <<: *airflow-common
     container_name: dataflow-airflow-scheduler
     command: scheduler
     healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
-      interval: 15s
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      airflow-metadata-db:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - dataflow-backend
+
+  # ----------------------------------------------------------------------------
+  # 6. DataFlow Application — Non-Root ETL, Alembic Migration & dbt CLI Runtime
+  # ----------------------------------------------------------------------------
+  dataflow-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app
+    container_name: dataflow-app
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      DBT_PROJECT_DIR: /app/dbt_project
+      DBT_PROFILES_DIR: /app/dbt_project
+      DBT_TARGET: docker
+      PYTHONPATH: /app
+    volumes:
+      - ./alembic.ini:/app/alembic.ini:ro
+      - ./database:/app/database
+      - ./ingestion:/app/ingestion
+      - ./transformation:/app/transformation
+      - ./dbt_project:/app/dbt_project
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./tests:/app/tests
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        alembic upgrade head
+        exec python -c '
+        import signal, sys, time
+        stop = False
+        def _stop(*_):
+            global stop
+            stop = True
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        while not stop:
+            time.sleep(5)
+        sys.exit(0)
+        '
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from database.connection import check_connection; raise SystemExit(0 if check_connection(max_attempts=1, delay_seconds=0) else 1)",
+        ]
+      interval: 30s
       timeout: 10s
       retries: 5
       start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
-      airflow-init:
-        condition: service_completed_successfully
     restart: unless-stopped
+    networks:
+      - dataflow-backend
+      - dataflow-frontend
 
+  # ----------------------------------------------------------------------------
+  # 7. Streamlit Analytics Dashboard
+  # ----------------------------------------------------------------------------
   streamlit:
     build:
       context: .
@@ -127,28 +260,68 @@ services:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
+      DBT_PROJECT_DIR: /app/dbt_project
+      DBT_PROFILES_DIR: /app/dbt_project
       DBT_TARGET: docker
+      STREAMLIT_SERVER_ADDRESS: 0.0.0.0
+      STREAMLIT_SERVER_PORT: ${STREAMLIT_SERVER_PORT:-8501}
     ports:
-      - "${STREAMLIT_SERVER_PORT:-8501}:8501"
+      - "127.0.0.1:${STREAMLIT_SERVER_PORT:-8501}:8501"
     volumes:
+      - ./.streamlit:/app/.streamlit:ro
+      - ./dashboard:/app/dashboard
+      - ./database:/app/database
+      - ./ingestion:/app/ingestion
+      - ./transformation:/app/transformation
+      - ./dbt_project:/app/dbt_project
       - ./data:/app/data
       - ./logs:/app/logs
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "http://localhost:8501/_stcore/health"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
-      start_period: 20s
     depends_on:
       postgres:
         condition: service_healthy
+      dataflow-app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
     networks:
-      - dataflow-net
+      - dataflow-backend
+      - dataflow-frontend
+
+  # ----------------------------------------------------------------------------
+  # 8. LocalStack (Optional Local AWS S3 Emulator: --profile aws-local)
+  # ----------------------------------------------------------------------------
+  localstack:
+    image: localstack/localstack:3.8
+    container_name: dataflow-localstack
+    profiles: ["aws-local"]
+    environment:
+      SERVICES: s3
+      DEFAULT_REGION: ${AWS_REGION:-ap-south-1}
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      - localstack_data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:4566/_localstack/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - dataflow-backend
+
+networks:
+  dataflow-backend:
+    driver: bridge
+  dataflow-frontend:
+    driver: bridge
 
 volumes:
   postgres_data:
-
-networks:
-  dataflow-net:
-    driver: bridge
+  airflow_db_data:
+  localstack_data:

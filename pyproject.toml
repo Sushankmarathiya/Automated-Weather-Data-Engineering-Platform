@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dataflow-weather-platform"
+version = "2.0.0"
+description = "DATAFLOW — Automated End-to-End Weather Data Engineering & Analytics Platform"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pandas~=3.1.2",
+    "numpy~=2.5.5",
+    "requests~=2.34.2",
+    "tenacity~=9.2.1",
+    "python-dotenv~=1.2.4",
+    "pydantic~=2.14.4",
+    "SQLAlchemy~=2.1.10",
+    "psycopg2-binary~=2.9.13",
+    "alembic~=1.20.1",
+    "boto3~=1.45.0",
+    "botocore~=1.45.0",
+    "dbt-core~=1.11.17",
+    "dbt-postgres~=1.11.0",
+    "streamlit~=1.68.0",
+    "plotly~=7.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest~=9.2.0",
+    "pytest-mock~=3.17.0",
+]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: Tests requiring live external services (PostgreSQL, LocalStack, Docker)",
+    "api: Live Open-Meteo HTTP API integration tests",
+    "dbt: dbt Core parsing, compilation, execution, and schema tests",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:pkg_resources.*",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [
+    ".venv",
+    ".venv*",
+    "dbt_project/target",
+    "dbt_project/dbt_packages",
+    "data",
+    "logs",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

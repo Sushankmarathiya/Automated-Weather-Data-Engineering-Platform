@@ -1,19 +1,46 @@
+# Version control & CI
+.git/
+.github/
+
+# Python virtual environments & caches
 .venv/
 .venv*/
-.git/
-.pytest_cache/
+venv/
 __pycache__/
 *.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environment secrets (never bake .env into Docker images)
 .env
-logs/*
-!logs/.gitkeep
+.env.*
+!.env.example
+
+# Runtime data, logs & local Airflow state (mounted via Compose volumes)
 data/bronze/*
-!data/bronze/.gitkeep
 data/silver/*
-!data/silver/.gitkeep
+data/lake/*
+logs/*
+airflow/logs/*
+airflow/standalone_admin_password.txt
+
+# dbt generated artifacts & user telemetry
 dbt_project/target/
 dbt_project/dbt_packages/
 dbt_project/logs/
-airflow/logs/
-airflow/airflow.db
-airflow/airflow.cfg
+dbt_project/.user.yml
+
+# Editor / OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Documentation markdown (keep dbt docs & README needed inside containers)
+*.md
+!README.md
+!dbt_project/**/*.md

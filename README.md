@@ -1,125 +1,139 @@
-# DATAFLOW — Automated End-to-End Weather Data Engineering Platform
+# DATAFLOW — Automated Weather Data Engineering Platform
 
-DATAFLOW is a production-grade, end-to-end Data Engineering platform that automates weather data ingestion, validation, cleaning, warehousing, dimensional modeling, data quality auditing, workflow orchestration, and interactive analytics for **238 Indian capitals and major cities across all 28 States and 8 Union Territories**.
+> **GitHub Repository Description (for About section):**
+> *Production-grade end-to-end weather data engineering platform built with Python, Open-Meteo API, AWS S3, PostgreSQL, Alembic, Apache Airflow, dbt Core, Docker, and Streamlit across 238 Indian cities.*
+
+[![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Apache Airflow 2.10.5](https://img.shields.io/badge/Apache%20Airflow-2.10.5-017CEE?logo=apacheairflow&logoColor=white)](AIRFLOW_DOCUMENTATION.md)
+[![dbt Core 1.11](https://img.shields.io/badge/dbt%20Core-1.11-FF694B?logo=dbt&logoColor=white)](DBT_DOCUMENTATION.md)
+[![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](DATABASE_SCHEMA.md)
+[![Streamlit](https://img.shields.io/badge/Streamlit-Analytics%20UI-FF4B4B?logo=streamlit&logoColor=white)](dashboard/app.py)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
 
 ---
 
-## Architecture Overview
+## 1. Project Introduction
 
-DATAFLOW implements a **Medallion Architecture (Bronze -> Silver -> Gold)** backed by PostgreSQL, orchestrated by Apache Airflow, transformed and tested with dbt Core, and visualized through Streamlit and Plotly.
+**DATAFLOW (DataFlow – Weather Intelligence Platform)** is an end-to-end, containerized data engineering platform that automates ingestion, raw data lake archiving, validation, cleaning, relational warehousing, SQL analytics modeling, workflow orchestration, data quality auditing, and interactive weather visualization for **238 Indian cities covering all 28 States and 8 Union Territories**.
+
+Instead of relying on brittle one-off scripts or live API polling from dashboards, DATAFLOW implements a modern **Medallion Lakehouse Architecture (Bronze → Silver → Gold)** backed by PostgreSQL 16, AWS S3 (with LocalStack support), Apache Airflow, dbt Core, Alembic migrations, Pytest, and a bright minimalist Streamlit + Plotly UI.
+
+---
+
+## 2. Problem Statement
+
+Real-world weather analytics teams face recurring operational bottlenecks when building weather pipelines:
+- **Unreliable upstream API calls**: Repeating uncached API requests wastes quotas, fails on transient `429`/`5xx`/timeouts, and risks duplicate records across retries.
+- **Lack of schema guarantees**: Untyped JSON blobs break downstream BI charts when timestamps lack timezone normalization or values fall outside physical bounds.
+- **Coupled dashboards**: Querying external APIs on every page refresh creates slow, rate-limited dashboards instead of reproducible historical & forecast analytics.
+- **Dependency & DB conflicts**: Co-locating Apache Airflow (`SQLAlchemy < 2.0`) alongside modern ETL/dbt stacks (`SQLAlchemy 2.x`, `dbt-core 1.11`) breaks monolithic virtual environments unless isolated cleanly.
+
+DATAFLOW solves these challenges with idempotent content-hash ingestion, decoupled XCom staging, Alembic-versioned PostgreSQL schemas, dbt Gold marts, isolated Docker environments, and comprehensive monitoring.
+
+---
+
+## 3. Architecture Overview
 
 ```mermaid
 flowchart LR
-    API["Open-Meteo API (Forecast & Archive)"] -->|"Python Ingestion (Retries & Idempotency)"| BRONZE["Bronze Layer (Raw JSON + raw_weather_data)"]
-    BRONZE -->|"Cleaning, Validation & Normalization"| SILVER["Silver Layer (stg_weather + Silver Files)"]
-    SILVER -->|"PostgreSQL Load (Upsert)"| DW["PostgreSQL Warehouse (dim_city, fact_weather)"]
-    DW -->|"dbt Core (Staging -> Intermediate -> Marts)"| GOLD["Gold Layer (daily_weather_summary & Trends)"]
-    GOLD -->|"Interactive Analytics & Monitoring"| UI["Streamlit + Plotly Dashboard"]
-    AF["Apache Airflow (weather_data_pipeline DAG)"] -.->|"Orchestrates & Logs"| BRONZE
-    AF -.->|"Orchestrates & Logs"| SILVER
-    AF -.->|"Orchestrates & Logs"| DW
-    AF -.->|"Orchestrates & Logs"| GOLD
+    API["Open-Meteo API\n(/v1/forecast & /v1/archive)\n238 Indian Cities"] -->|"Retries + Validation"| S3["AWS S3 Data Lake\nraw/ -> processed/ -> analytics/\n(or LocalStack / data/lake)"]
+    API -->|"Content-Hash Dedup"| BRONZE["Bronze Layer\nbronze.raw_weather_data\npublic.weather_raw"]
+    BRONZE -->|"Pandas Cleaning & DQ"| SILVER["Silver Layer\nsilver.stg_weather\nParquet Files"]
+    SILVER -->|"Batch UPSERT"| GOLD["PostgreSQL Warehouse\ngold.dim_city, fact_weather\npublic.weather_observations"]
+    GOLD -->|"dbt build (Isolated venv)"| DBT["Gold Analytical Marts\nmart_daily_temperature\nmart_monthly_weather_trends\nmart_location_comparison"]
+    DBT -->|"Parameterized SQL"| UI["Streamlit + Plotly\n7-Section Intelligence UI"]
+    AF["Apache Airflow 2.10.5\n9-Task DAG + Isolated Metadata DB"] -.->|"Orchestrates & Audits"| BRONZE
+    AF -.->|"Monitors Freshness & DQ"| DBT
 ```
 
-### 1. Data Source — Open-Meteo API
-- **Cities Tracked**: **238 cities across all 28 Indian States and 8 Union Territories** (centralized in [ingestion/cities_catalog.json](file:///c:/Users/susha/OneDrive/Desktop/DataFlow/ingestion/cities_catalog.json), including `Delhi`, `New Delhi`, `Mumbai`, `Bengaluru`, `Chennai`, `Hyderabad`, `Kolkata`, and every state/UT capital & major city).
-- **Metrics Extracted**: Temperature (`temperature_2m`), Relative Humidity (`relative_humidity_2m`), Precipitation (`precipitation`), Wind Speed (`wind_speed_10m`), Weather Code (`weather_code`), Timestamp (`time`), Latitude, Longitude, and City Name.
-- **Modes**: Supports batched **forecast** (`/v1/forecast`) and **historical archive** (`/v1/archive`) endpoints via centralized configuration.
-
-### 2. Three-Layer Medallion Architecture
-| Layer | Purpose | Storage & Artifacts |
-| :--- | :--- | :--- |
-| **Bronze (Raw)** | Preserve immutable source truth for replayability and audit | Raw API JSON snapshots in `data/bronze/` and `raw_weather_data` table with extraction timestamps and source metadata |
-| **Silver (Cleaned & Conformed)** | Clean records, handle missing values, deduplicate, enforce UTC timestamps, validate types, and normalize city attributes | Validated records in `data/silver/` and `stg_weather` table |
-| **Gold (Analytics-Ready)** | Dimensional & aggregated marts for BI and trend analysis | `dim_city`, `fact_weather`, `daily_weather_summary`, and monthly/city-level dbt marts |
-
-### 3. Warehouse & Observability Tables (PostgreSQL)
-- **Data Tables**: `raw_weather_data`, `stg_weather`, `dim_city`, `fact_weather`, `daily_weather_summary`
-- **Operational & Governance Tables**: `pipeline_execution_logs`, `data_quality_results`
-- **Integrity**: Enforced via primary keys, foreign keys, unique natural keys (for idempotent upserts), check constraints, and indexes.
-
-### 4. Orchestration — Apache Airflow (`weather_data_pipeline`)
-Daily scheduled and manually triggerable DAG executing seven sequential tasks with retries, structured logging, and status tracking:
-1. `extract_weather_data`
-2. `validate_raw_data`
-3. `transform_weather_data`
-4. `load_to_postgres`
-5. `run_dbt_models`
-6. `run_data_quality_checks`
-7. `generate_pipeline_report`
-
-### 5. Transformation & Testing — dbt Core (`dbt-postgres`)
-- **Staging models**: Clean column naming, casting, and source freshness references.
-- **Intermediate models**: City-level joins, derived weather classifications, and rolling metrics.
-- **Mart models**: Daily and monthly temperature, humidity, wind, and precipitation summaries.
-- **Automated Tests**: `unique`, `not_null`, `relationships`, and custom data quality assertions.
-
-### 6. Analytics & Monitoring — Streamlit + Plotly
-- **Overview**: Total weather records, tracked cities, latest ingestion timestamp, pipeline success rate, and average temperature.
-- **Weather Analytics**: Interactive temperature trends, humidity trends, rainfall analysis, wind speed comparisons, and cross-city comparisons.
-- **Data Engineering Monitoring**: Pipeline run history, success vs. failure counts, records extracted/processed, and data quality check outcomes.
+Detailed architectural breakdown: **[ARCHITECTURE.md](ARCHITECTURE.md)**
 
 ---
 
-## Dependency Compatibility Strategy
+## 4. Technology Stack
 
-DATAFLOW isolates conflicting Python dependency trees intentionally:
-- **ETL, dbt, Dashboard & Tests (`requirements.txt`)**: Targets **Python 3.11** inside Docker (and supports **Python 3.11–3.13** locally) with `SQLAlchemy >= 2.0.35`, `pandas >= 2.2.3`, `dbt-core >= 1.10.0`, `dbt-postgres >= 1.10.0`, `streamlit >= 1.45.0`, `plotly >= 5.24.0`, and `pytest >= 8.3.0`.
-- **Apache Airflow (`apache/airflow:2.10.5-python3.11`)**: Airflow 2.10.x requires `SQLAlchemy < 2.0`. Running Airflow in its official Python 3.11 container with official Airflow constraints—and invoking `dbt` inside an isolated virtualenv—prevents `SQLAlchemy`, `pydantic`, and `protobuf` resolution conflicts.
-
----
-
-## Project Structure
-
-```text
-Automated-Weather-Data-Engineering-Platform/
-├── airflow/
-│   └── dags/                  # Airflow DAG definitions (weather_data_pipeline)
-├── ingestion/                 # Open-Meteo API client, extraction & Bronze storage
-├── transformation/            # Cleaning, validation & Silver transformations
-├── database/                  # SQLAlchemy connection manager & PostgreSQL DDL
-├── dbt_project/
-│   └── models/
-│       ├── staging/           # dbt staging models
-│       ├── intermediate/      # dbt intermediate models
-│       └── marts/             # dbt analytics marts
-├── dashboard/                 # Streamlit + Plotly analytics application
-├── tests/                     # Unit, data quality & integration tests (Pytest)
-├── data/
-│   ├── bronze/                # Raw immutable JSON payloads
-│   └── silver/                # Cleaned & validated datasets
-├── logs/                      # Application and ETL runtime logs
-├── Dockerfile                 # Application container definition
-├── docker-compose.yml         # Multi-service orchestration (Postgres, Airflow, Streamlit)
-├── requirements.txt           # Core Python dependencies
-├── .env.example               # Environment variable template
-├── .gitignore                 # Git exclusion rules
-└── README.md                  # Architecture & setup documentation
-```
+| Layer | Technologies |
+| :--- | :--- |
+| **Data Source** | Open-Meteo REST API (`/v1/forecast`, `/v1/archive`) |
+| **Ingestion & ETL** | Python 3.11–3.13, Pandas, NumPy, PyArrow, Requests, Tenacity, Pydantic |
+| **Cloud Storage** | AWS S3 (`boto3`), LocalStack (`--profile aws-local`), Atomic Local Lake Fallback |
+| **Data Warehouse & Migrations** | PostgreSQL 16, SQLAlchemy 2.1, Psycopg2, Alembic |
+| **Orchestration** | Apache Airflow 2.10.5 (`LocalExecutor`, dedicated `airflow-metadata-db`) |
+| **Analytical Modeling** | dbt Core 1.11 + `dbt-postgres` (isolated in `/opt/dbt_venv`) |
+| **Analytics Dashboard** | Streamlit, Plotly, Custom Bright Frosted CSS & Animated SVG Lineage |
+| **Testing & SRE Quality** | Pytest, `pytest-mock`, Ruff rules (`pyproject.toml`), Secret Redaction & Freshness SLA |
+| **Container Infrastructure** | Multi-stage non-root Docker (`Dockerfile`) & Docker Compose (`docker-compose.yml`) |
 
 ---
 
-## Prerequisites & Installation
+## 5. Key Features
+
+- **Pan-India Coverage**: Tracks 238 capitals and major cities across all 28 States and 8 Union Territories (`ingestion/cities_catalog.json`).
+- **Idempotent Medallion Storage**: SHA-256 JSON deduplication in Bronze (`ON CONFLICT DO NOTHING`) and composite-key batch UPSERTs in Silver/Gold (`ON CONFLICT DO UPDATE`).
+- **Decoupled 9-Task Airflow DAG**: Avoids re-calling external APIs on retry, supports historical archive backfills, enforces timeouts/retries, and emits Slack/webhook alerts.
+- **dbt Core Modeling & Business Tests**: Staging views, incremental intermediate models, weighted city comparison ranks, heat-stress flags, monthly trends, and custom SQL integrity tests.
+- **7-Section Weather Intelligence Platform**: Overview (6 interactive KPIs), Live Weather Snapshot (DB-backed), Historical Analysis (`archive` vs `forecast`), Location Comparison, Weather Trends (Play/Pause time-lapse), Data Quality, and Pipeline Monitoring (with animated SVG lineage & Data Freshness SLA).
+- **Security & SRE Guardrails**: Automatic JSON/text log secret redaction, configurable `POSTGRES_SSLMODE`, SQLAlchemy bind parameters, least-privilege `dataflow_readonly` role, and graceful `SIGINT`/`SIGTERM` shutdown.
+
+---
+
+## 6. ETL Workflow
+
+1. **Extract**: Batched/per-city calls to Open-Meteo for temperature, humidity, precipitation, rain, wind speed/direction, surface/MSL pressure, and WMO weather codes with Tenacity exponential backoff.
+2. **Store Raw (Bronze)**: Atomic JSON snapshots (`data/bronze/`), optional Hive-partitioned S3 uploads (`raw/weather/year=.../month=.../day=.../location=.../weather_data.json`), and PostgreSQL `bronze.raw_weather_data`.
+3. **Validate & Clean (Silver)**: UTC timestamp enforcement, missing-value gap interpolation (`ETL_INTERPOLATION_MAX_GAP_HOURS`), numeric range validation, derived thermal/wind metrics, and Parquet persistence.
+4. **Load (Gold & 3NF)**: Transactional chunked batch UPSERTs (`execute_values`) into `silver.stg_weather`, `gold.fact_weather`, `gold.daily_weather_summary`, and normalized `public.weather_observations`.
+5. **Audit & Model**: Records Bronze/Silver/Gold + `gold_data_freshness_sla` checks in `monitoring.data_quality_results`, runs `dbt build`, and generates structured run reports.
+
+Deep dive: **[ETL_DOCUMENTATION.md](ETL_DOCUMENTATION.md)**
+
+---
+
+## 7. Database Schema
+
+DATAFLOW preserves its **Medallion Warehouse** (`bronze`, `silver`, `gold`, `monitoring`) alongside **Alembic-managed 3NF tables** (`public.locations`, `public.pipeline_runs`, `public.weather_raw`, `public.weather_observations`, `public.ingestion_logs`):
+- Strict `PRIMARY KEY`, `FOREIGN KEY`, `UNIQUE`, and domain `CHECK` constraints
+- Covering analytical & lookup indexes on `(city_id, observation_date DESC)`, `(observed_at DESC)`, and `(run_id, status)`
+- Read-only analytics role **`dataflow_readonly`** (`SELECT` on `gold` and `monitoring`)
+
+Full ER diagram, constraints, and migration commands: **[DATABASE_SCHEMA.md](DATABASE_SCHEMA.md)**
+
+---
+
+## 8. Project Screenshots & UI Sections
+
+**DataFlow – Weather Intelligence Platform** serves all analytical views from PostgreSQL and dbt Gold marts across 7 navigation tabs:
+
+| Tab | Highlights |
+| :--- | :--- |
+| **1. Overview** | 6 animated KPI cards (`Avg/Max/Min Temp`, `Avg Humidity`, `Total Rainfall`, `Total Observations`), metric trajectory, India spatial geo map, CSV export |
+| **2. Live Weather** | Latest stored PostgreSQL snapshot per city, WMO weather condition breakdown, city ledger, CSV export |
+| **3. Historical Analysis** | `archive` vs `forecast` curves, daily min/max band + 7d moving average, day-over-day swings, rainfall histogram |
+| **4. Location Comparison** | City temperature leaderboard, grouped Avg/Max wind speed analysis, climate matrix bubble chart, benchmark CSV |
+| **5. Weather Trends** | Hourly/daily trends, monthly rollups (`mart_monthly_weather_trends`), rainy days, Play/Pause Time-Lapse evolution |
+| **6. Data Quality** | Quality pass rate, layer/rule breakdown charts, filterable audit ledger (`monitoring.data_quality_results`) |
+| **7. Pipeline Monitoring** | Animated SVG lineage banner, last run, current status, ingested rows, failures, Data Freshness SLA, execution logs |
+
+> **Adding Screenshots for GitHub Showcase:** Save captured browser screenshots (`overview.png`, `live_weather.png`, `monitoring_lineage.png`, `airflow_dag.png`) under `docs/screenshots/` after launching `http://localhost:8501` and `http://localhost:8080`, then embed them directly below.
+
+---
+
+## 9. Installation Instructions (Local Development)
 
 ### Prerequisites
 - **Git** (`2.x+`)
-- **Docker** (`24.x+`) and **Docker Compose** (`docker-compose v2+` or `v5+`)
-- **Python** (`3.11` recommended in containers; `3.11–3.13` supported for local ETL/dbt/Streamlit development)
+- **Docker Engine / Docker Desktop** + **Docker Compose v2+**
+- **Python** (`3.11–3.13`)
 
-### 1. Clone and Configure Environment Variables
+### Setup Steps
 ```powershell
 git clone https://github.com/Sushankmarathiya/Automated-Weather-Data-Engineering-Platform.git
 cd Automated-Weather-Data-Engineering-Platform
-Copy-Item .env.example .env
-```
-Open `.env` and replace all `change_me_*` placeholders with secure local credentials and a generated Airflow Fernet key:
-```powershell
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
 
-### 2. Local Python Virtual Environment Setup (For ETL, dbt & Tests)
-Using a dedicated virtual environment keeps your global Python installation clean:
-```powershell
+# 1. Create local environment file (never commit .env)
+Copy-Item .env.example .env
+
+# 2. Create virtual environment and install pinned dependencies
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -128,37 +142,100 @@ pip install -r requirements.txt
 
 On Linux / macOS:
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-### 3. Docker Compose Stack (PostgreSQL, Apache Airflow & Streamlit)
-Ensure `.env` exists (copied from `.env.example`) and Docker Desktop is running, then build and start the full containerized platform:
-```powershell
-docker-compose up -d --build
-```
-Once healthy, access the services locally:
-- **Streamlit Analytics Dashboard**: `http://localhost:8501`
-- **Apache Airflow UI**: `http://localhost:8080` (credentials from `.env`: `_AIRFLOW_WWW_USER_USERNAME` / `_AIRFLOW_WWW_USER_PASSWORD`)
-- **PostgreSQL Warehouse**: `localhost:5432` (database `dataflow_dw`)
-
-To trigger the full 7-task pipeline manually via Airflow CLI inside Docker:
-```powershell
-docker exec dataflow-airflow-scheduler airflow dags test weather_data_pipeline 2026-12-08
+cp .env.example .env
+python3 -m venv .venv && source .venv/bin/activate
+pip install --upgrade pip && pip install -r requirements.txt
 ```
 
 ---
 
-## Development Roadmap
+## 10. Docker Setup (Full Containerized Stack)
 
-- **Phase 1 (Complete)**: Environment audit, dependency compatibility check, directory scaffold, `.env.example`, `.gitignore`, `requirements.txt`, and architecture documentation.
-- **Phase 2 (Complete)**: PostgreSQL database schema (`database/schema.sql`), connection/session layer (`database/connection.py`), and database unit & integration tests (`tests/test_database.py`).
-- **Phase 3 (Complete)**: Open-Meteo API client (`ingestion/api_client.py`), Bronze JSON & PostgreSQL storage (`ingestion/raw_storage.py`), extraction CLI (`ingestion/extract.py`), and ingestion tests (`tests/test_ingestion.py`).
-- **Phase 4 (Complete)**: Silver validation (`transformation/validation.py`), cleaning & normalization (`transformation/clean.py`), Parquet & idempotent PostgreSQL loading (`transformation/transform.py`), and transformation tests (`tests/test_transformation.py`).
-- **Phase 5 (Complete)**: dbt Core project (`dbt_project/`), staging/intermediate/mart models, schema & singular tests, and `tests/test_dbt.py`.
-- **Phase 6 (Complete)**: Apache Airflow DAG `weather_data_pipeline` ([airflow/dags/weather_data_pipeline.py](file:///c:/Users/susha/OneDrive/Desktop/DataFlow/airflow/dags/weather_data_pipeline.py)), reusable task handlers (`transformation/pipeline_tasks.py`), and DAG/pipeline tests (`tests/test_airflow_dag.py`).
-- **Phase 7 (Complete)**: Multi-target Docker & Docker Compose stack (`Dockerfile`, `docker-compose.yml`, `.dockerignore`, `database/init_databases.sh`).
-- **Phase 8 (Complete)**: Streamlit + Plotly analytics & monitoring dashboard ([dashboard/app.py](file:///c:/Users/susha/OneDrive/Desktop/DataFlow/dashboard/app.py), [dashboard/queries.py](file:///c:/Users/susha/OneDrive/Desktop/DataFlow/dashboard/queries.py)) and tests (`tests/test_dashboard.py`).
-- **Phase 9 (Complete)**: Full Pytest suite across unit, validation, database, dbt, dashboard, and end-to-end pipeline integration tests (`tests/`).
+Start **PostgreSQL (`postgres`)**, **Airflow Metadata DB (`airflow-metadata-db`)**, **Airflow Init (`airflow-init`)**, **Airflow Webserver & Scheduler**, **DataFlow App (`dataflow-app`)**, and **Streamlit (`streamlit`)**:
+
+```powershell
+docker compose up -d --build
+docker compose ps
+```
+
+Service endpoints (bound to `127.0.0.1`):
+- **Streamlit Dashboard**: `http://localhost:8501`
+- **Apache Airflow UI**: `http://localhost:8080`
+- **PostgreSQL Warehouse**: `127.0.0.1:5432` (`dataflow_dw`)
+- **Optional LocalStack S3**: `docker compose --profile aws-local up -d localstack` (`127.0.0.1:4566`)
+
+---
+
+## 11. Airflow Setup
+
+`airflow-init` automatically runs `airflow db migrate` and creates the admin user defined in `.env` (`_AIRFLOW_WWW_USER_USERNAME` / `_AIRFLOW_WWW_USER_PASSWORD`).
+
+Trigger `weather_data_pipeline` (`@daily`, 9 tasks) manually via the Airflow UI (`http://localhost:8080`) or CLI:
+```powershell
+docker exec dataflow-airflow-scheduler airflow dags trigger weather_data_pipeline
+```
+Full DAG configuration & backfill guide: **[AIRFLOW_DOCUMENTATION.md](AIRFLOW_DOCUMENTATION.md)**
+
+---
+
+## 12. dbt Setup
+
+Run dbt models and schema/business integrity tests against PostgreSQL:
+```powershell
+# Apply Alembic database migrations first (automatically run by dataflow-app in Docker)
+.\.venv\Scripts\python.exe -m alembic upgrade head
+
+# Run and test all staging, intermediate, and Gold mart models
+.\.venv\Scripts\dbt.exe build --project-dir dbt_project --profiles-dir dbt_project
+```
+Full model & test reference: **[DBT_DOCUMENTATION.md](DBT_DOCUMENTATION.md)**
+
+---
+
+## 13. Streamlit Dashboard Setup
+
+Inside Docker, Streamlit launches automatically at `http://localhost:8501`. To run locally against your running PostgreSQL container:
+```powershell
+.\.venv\Scripts\streamlit.exe run dashboard\app.py
+```
+
+---
+
+## 14. AWS S3 Setup
+
+Set `S3_ENABLED=true` and `S3_BUCKET_NAME` in `.env`. Production runtimes resolve IAM Roles automatically (no hardcoded keys), while local environments can use **LocalStack** (`--profile aws-local`) or fall back cleanly to `data/lake/`.
+
+Complete bucket creation, lifecycle tiering, and IAM JSON policies: **[AWS_SETUP.md](AWS_SETUP.md)**
+
+---
+
+## 15. Environment Configuration
+
+Copy [.env.example](.env.example) to `.env` and customize credentials before running:
+- `POSTGRES_*`, `POSTGRES_SSLMODE` (`prefer` locally, `require` in managed cloud)
+- `AIRFLOW_DB_*`, `_AIRFLOW_WWW_USER_*`, `AIRFLOW__CORE__FERNET_KEY`, `AIRFLOW_FAILURE_WEBHOOK_URL`
+- `OPEN_METEO_*` (URLs, retries, timeout, hourly variables, forecast/past days)
+- `S3_*` (`S3_ENABLED`, `S3_BUCKET_NAME`, `S3_ENDPOINT_URL`, `S3_FALLBACK_TO_LOCAL`)
+- `DATA_FRESHNESS_MAX_LAG_HOURS`, `ETL_*`, `DBT_TARGET`, `LOG_FORMAT` (`text` or `json`)
+
+---
+
+## 16. Testing, Security, Cloud Deployment & Troubleshooting
+
+- **Testing & Pytest Configuration**: See [TESTING.md](TESTING.md) and [pyproject.toml](pyproject.toml) (`pytest tests/ -m "not api" -v` for offline/DB runs; `pytest tests/ -v` for full live API + DB E2E).
+- **Security Policy**: See [SECURITY.md](SECURITY.md) for log scrubbing, least-privilege DB roles, TLS, and container hardening.
+- **Cloud Deployment Evaluation**: See [DEPLOYMENT.md](DEPLOYMENT.md) for realistic sizing across Streamlit, PostgreSQL, Airflow, and AWS S3.
+
+### Common Troubleshooting
+- **Open-Meteo DNS / timeout errors (`NameResolutionError` / `11001`)**: Check outbound internet access or run offline-safe tests via `pytest tests/ -m "not api" -v`.
+- **Dashboard shows "dbt mart unavailable" fallback logs**: Run `dbt build --project-dir dbt_project --profiles-dir dbt_project` (or trigger the Airflow DAG) to materialize Gold marts.
+- **Windows OneDrive file locking during Docker / Git operations**: Keep `.venv/` and `data/` untracked and pause sync briefly if renaming folders.
+
+---
+
+## 17. Future Improvements
+
+- **CI/CD Pipeline (GitHub Actions)**: Automate `ruff` linting, static Docker config tests, and mocked/PostgreSQL service-container Pytest runs on every PR.
+- **Kafka / Streaming Weather Alerts**: Add real-time threshold alerting (extreme heatwave or heavy rainfall spikes) using event streaming.
+- **Prometheus + Grafana Exporter**: Expose Open-Meteo API latency histograms and Airflow task SLAs alongside PostgreSQL telemetry.
+- **Partitioned Time-Series Pruning**: Migrate `weather_observations` to native PostgreSQL range partitioning by month as multi-year historical archives grow.

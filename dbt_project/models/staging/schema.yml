@@ -2,7 +2,7 @@ version: 2
 
 models:
   - name: stg_cities
-    description: "Active tracked cities dimension staging view."
+    description: "Active tracked Indian cities dimension staging view."
     columns:
       - name: city_id
         data_tests:
@@ -13,10 +13,39 @@ models:
           - unique
           - not_null
 
+  - name: stg_locations
+    description: "Normalized location dimension view covering all tracked cities and union territories."
+    columns:
+      - name: location_id
+        description: "Surrogate primary key for the location."
+        data_tests:
+          - unique
+          - not_null
+      - name: city_name
+        description: "Canonical city name (e.g., Bengaluru, Delhi, Mumbai)."
+        data_tests:
+          - unique
+          - not_null
+      - name: city_slug
+        description: "Lowercase filesystem-safe slug matching S3 location partitions."
+        data_tests:
+          - unique
+          - not_null
+      - name: state
+        data_tests:
+          - not_null
+      - name: latitude
+        data_tests:
+          - not_null
+      - name: longitude
+        data_tests:
+          - not_null
+
   - name: stg_weather_observations
-    description: "Standardized hourly weather observations from Silver staging."
+    description: "Standardized hourly weather observations from Silver staging with UTC calendar keys."
     columns:
       - name: weather_observation_key
+        description: "Deterministic MD5 surrogate key on (city_name, observed_at UTC, data_type)."
         data_tests:
           - unique
           - not_null
@@ -25,7 +54,7 @@ models:
           - not_null
           - relationships:
               arguments:
-                to: ref('stg_cities')
+                to: ref('stg_locations')
                 field: city_name
       - name: observed_at
         data_tests:

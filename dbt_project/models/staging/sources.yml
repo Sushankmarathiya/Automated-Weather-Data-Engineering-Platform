@@ -7,6 +7,11 @@ sources:
     tables:
       - name: stg_weather
         description: "Hourly weather observations per city and endpoint type."
+        config:
+          loaded_at_field: ingested_at
+          freshness:
+            warn_after: { count: 36, period: hour }
+            error_after: { count: 72, period: hour }
         columns:
           - name: stg_id
             data_tests:
@@ -24,7 +29,7 @@ sources:
     schema: gold
     tables:
       - name: dim_city
-        description: "Canonical dimension table of tracked Indian cities."
+        description: "Canonical dimension table of 238 tracked Indian cities."
         columns:
           - name: city_id
             data_tests:
@@ -36,3 +41,16 @@ sources:
               - not_null
       - name: fact_weather
         description: "Hourly weather fact table joined to dim_city."
+
+  - name: normalized
+    description: "Normalized PostgreSQL 3NF relational tables managed via Alembic migrations."
+    schema: public
+    tables:
+      - name: locations
+        description: "Normalized location master table with city_slug and state attributes."
+      - name: weather_observations
+        description: "Normalized hourly weather observations including rain, wind direction, and pressure."
+      - name: weather_raw
+        description: "Deduplicated immutable Open-Meteo API payload registry."
+      - name: pipeline_runs
+        description: "Master pipeline run lifecycle metadata."

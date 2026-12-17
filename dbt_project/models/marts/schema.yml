@@ -60,3 +60,95 @@ models:
       - name: observation_date
         data_tests:
           - not_null
+
+  - name: mart_daily_temperature
+    description: "Incremental daily temperature analytics mart with diurnal range, 7-day moving average, and heat stress flags."
+    columns:
+      - name: daily_temp_key
+        data_tests:
+          - unique
+          - not_null
+      - name: location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_locations')
+                field: location_id
+      - name: observation_date
+        data_tests:
+          - not_null
+      - name: avg_temperature_c
+        data_tests:
+          - not_null
+      - name: heat_stress_flag
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["Extreme Heat", "High Heat", "Cold Stress", "Normal"]
+
+  - name: mart_weather_summary
+    description: "Incremental comprehensive daily weather summary mart combining temperature, humidity, rainfall, wind, and WMO conditions."
+    columns:
+      - name: weather_summary_key
+        data_tests:
+          - unique
+          - not_null
+      - name: location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_locations')
+                field: location_id
+      - name: observation_date
+        data_tests:
+          - not_null
+      - name: avg_temperature_c
+        data_tests:
+          - not_null
+      - name: total_precipitation_mm
+        data_tests:
+          - not_null
+
+  - name: mart_location_comparison
+    description: "Cross-location weather comparison mart ranking all Indian cities by temperature, precipitation, and wind speed."
+    columns:
+      - name: location_comparison_key
+        data_tests:
+          - unique
+          - not_null
+      - name: location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_locations')
+                field: location_id
+      - name: avg_temperature_c
+        data_tests:
+          - not_null
+      - name: hottest_city_rank
+        data_tests:
+          - not_null
+
+  - name: mart_monthly_weather_trends
+    description: "Weighted monthly city-level weather trends mart with rainy days, wind peaks, and month-over-month temperature delta."
+    columns:
+      - name: monthly_trend_key
+        data_tests:
+          - unique
+          - not_null
+      - name: location_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_locations')
+                field: location_id
+      - name: observation_month
+        data_tests:
+          - not_null
+      - name: avg_temperature_c
+        data_tests:
+          - not_null
